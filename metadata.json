@@ -1,0 +1,6 @@
+{
+  "name": "Semáforo Ejidal",
+  "description": "Sistema integral de transparencia ejidal con portal de acceso para socios, tablero de avisos y módulo administrativo para pase de lista en asambleas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

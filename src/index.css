@@ -1,0 +1,24 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: #F0F2F5;
+  color: #1A1A1A;
+}
+
+/* Custom shadow/style helper for physical buttons mimicking the 3D click effect */
+.physical-btn {
+  border-bottom: 6px solid rgba(0, 0, 0, 0.2);
+  transition: all 0.1s ease;
+}
+
+.physical-btn:active {
+  border-bottom-width: 0px;
+  transform: translateY(4px);
+}
