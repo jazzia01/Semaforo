@@ -32,6 +32,7 @@ export interface Ejidatario {
   apoyos: Apoyo[];
   debeAgua?: number;
   debeFiesta?: number;
+  email?: string;
 }
 
 export interface Adjunto {
@@ -108,7 +109,7 @@ export const REGISTROS_FINANCIEROS_SEEDS: RegistroFinanciero[] = [
 export const EJIDATARIOS_SEEDS: Ejidatario[] = [
   {
     id: "pedro",
-    nombre: "Don Pedro Pérez",
+    nombre: "Pedro Pérez",
     genero: "M",
     ejido: "Ejido San Isidro, Coahuila",
     faenas: [
@@ -129,7 +130,7 @@ export const EJIDATARIOS_SEEDS: Ejidatario[] = [
   },
   {
     id: "maria",
-    nombre: "Doña María Gómez",
+    nombre: "María Gómez",
     genero: "F",
     ejido: "Ejido San Isidro, Coahuila",
     faenas: [
@@ -150,7 +151,7 @@ export const EJIDATARIOS_SEEDS: Ejidatario[] = [
   },
   {
     id: "cleto",
-    nombre: "Don Cleto Ortiz",
+    nombre: "Cleto Ortiz",
     genero: "M",
     ejido: "Ejido San Isidro, Coahuila",
     faenas: [

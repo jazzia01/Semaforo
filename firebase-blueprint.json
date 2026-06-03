@@ -1,0 +1,81 @@
+{
+  "entities": {
+    "Ejidatario": {
+      "title": "Ejidatario",
+      "description": "Representative schema of a registered ejidatario in the land register.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nombre": { "type": "string" },
+        "genero": { "type": "string", "enum": ["M", "F"] },
+        "ejido": { "type": "string" },
+        "debeAgua": { "type": "number" },
+        "debeFiesta": { "type": "number" },
+        "faenas": { "type": "array" },
+        "asambleas": { "type": "array" },
+        "apoyos": { "type": "array" }
+      },
+      "required": ["id", "nombre", "genero", "ejido"]
+    },
+    "RegistroFinanciero": {
+      "title": "RegistroFinanciero",
+      "description": "Financial ledger record of income or expense.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tipo": { "type": "string", "enum": ["ingreso", "gasto"] },
+        "concepto": { "type": "string" },
+        "monto": { "type": "number" },
+        "fecha": { "type": "string" },
+        "categoria": { "type": "string" },
+        "descripcion": { "type": "string" },
+        "adjuntos": { "type": "array" }
+      },
+      "required": ["id", "tipo", "concepto", "monto", "fecha", "categoria", "descripcion"]
+    },
+    "Aviso": {
+      "title": "Aviso",
+      "description": "Directorial announcements, regulations or formal town crier notices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tipo": { "type": "string", "enum": ["asamblea", "faena", "noticia"] },
+        "titulo": { "type": "string" },
+        "contenido": { "type": "string" },
+        "fecha": { "type": "string" },
+        "urgente": { "type": "boolean" },
+        "autor": { "type": "string" }
+      },
+      "required": ["id", "tipo", "titulo", "contenido", "fecha", "urgente", "autor"]
+    },
+    "ConfiguracionAgua": {
+      "title": "ConfiguracionAgua",
+      "description": "System configuration state tracking last monthly charges applied to ejidatarios.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ultimoMesCargado": { "type": "string" },
+        "fechaAplicacion": { "type": "string" }
+      },
+      "required": ["id", "ultimoMesCargado"]
+    }
+  },
+  "firestore": {
+    "/ejidatarios/{ejidatarioId}": {
+      "schema": "Ejidatario",
+      "description": "Main landholder registry documents containing compliance history and obligations."
+    },
+    "/registrosFinancieros/{registroId}": {
+      "schema": "RegistroFinanciero",
+      "description": "Audit trail ledger items of incomes and expenses."
+    },
+    "/avisos/{avisoId}": {
+      "schema": "Aviso",
+      "description": "Announcements broadcasted to the ejido."
+    },
+    "/configuracion/{configId}": {
+      "schema": "ConfiguracionAgua",
+      "description": "System variables and configurations."
+    }
+  }
+}

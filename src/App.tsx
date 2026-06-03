@@ -34,8 +34,11 @@ import {
   UserPlus,
   ChevronRight
 } from 'lucide-react';
-import { EJIDATARIOS_SEEDS, calcularEstadoSemaforo, Ejidatario, Faena, Asamblea, Apoyo } from './data';
+import { EJIDATARIOS_SEEDS, calcularEstadoSemaforo, Ejidatario, Faena, Asamblea, Apoyo, RegistroFinanciero } from './data';
 import FinancePanel from './components/FinancePanel';
+import { collection, onSnapshot, doc, setDoc, getDocFromServer, getDoc } from 'firebase/firestore';
+import { signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged, User } from 'firebase/auth';
+import { db, handleFirestoreError, OperationType, auth } from './firebase';
 
 export default function App() {
   // Estados de Sesión y Login nuevos (User Intent)
@@ -49,10 +52,11 @@ export default function App() {
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
   const [pinError, setPinError] = useState('');
 
-  // Fuente única de verdad: Lista completa de ejidatarios en estado reactivo
-  const [ejidatariosList, setEjidatariosList] = useState<Ejidatario[]>(() => {
-    return EJIDATARIOS_SEEDS;
-  });
+  // Firebase Auth State
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+
+  // Fuente única de verdad: Lista completa de ejidatarios en estado reactivo. Fallback a seeds iniciales.
+  const [ejidatariosList, setEjidatariosList] = useState<Ejidatario[]>(EJIDATARIOS_SEEDS);
 
   // Estado para la persona seleccionada en el prototipo
   const [selectedId, setSelectedId] = useState<string>('pedro');
@@ -71,37 +75,147 @@ export default function App() {
   const [nuevoGenero, setNuevoGenero] = useState<'M' | 'F'>('M');
   const [nuevoDebeAgua, setNuevoDebeAgua] = useState('0');
   const [nuevoDebeFiesta, setNuevoDebeFiesta] = useState('0');
+  const [registroError, setRegistroError] = useState<string | null>(null);
+  const [registroExitoso, setRegistroExitoso] = useState<boolean>(false);
 
-  // Sistema de Avisos de la Mesa Directiva (User Intent)
-  const [avisos, setAvisos] = useState([
-    {
-      id: "av1",
-      tipo: "asamblea",
-      titulo: "Convocatoria a Asamblea General Ordinaria",
-      contenido: "Se cita a todo el ejido este sábado a las 10:00 AM en el salón comunal. El punto central será acordar la distribución de turnos en las compuertas de agua del riego del temporal de verano y revisar el estado del fondo público comunitario.",
-      fecha: "20 de Mayo, 2026",
-      urgente: true,
-      autor: "Comisariado Ejidal"
-    },
-    {
-      id: "av2",
-      tipo: "faena",
-      titulo: "Trabajo Comunitario: Conducción de la Acequia Mayor",
-      contenido: "Buenas tardes compañeros. El próximo domingo a las 7:00 AM realizaremos la faena de remoción de fango y limpieza general del camino principal. Recuerden asistir con pala y rastrillo. Quienes asistan mantendrán su semáforo de apoyos verde y libre de multas.",
-      fecha: "18 de Mayo, 2026",
-      urgente: false,
-      autor: "Comisión de Caminos y Aguas"
-    },
-    {
-      id: "av3",
-      tipo: "noticia",
-      titulo: "Entrega Autorizada del Fertilizante Estatal de Siembra",
-      contenido: "Estimados ejidatarios, se confirma que el lote de fertilizantes gratis del bienestar ya está en las bodegas centrales del ejido. La entrega inicia este lunes de 8 AM a 2 PM. Recuerden que para recoger es indispensable presentar su Semáforo Verde (estar al corriente) sin multas pendientes.",
-      fecha: "15 de Mayo, 2026",
-      urgente: false,
-      autor: "Tesorería Ejidal"
+  // Controladores de simulación de fecha y facturación de agua automática
+  const [fechaSimulada, setFechaSimulada] = useState<Date | null>(null);
+  const [estaBuscandoCargos, setEstaBuscandoCargos] = useState(false);
+  const [cargoAplicadoExitoso, setCargoAplicadoExitoso] = useState<string | null>(null);
+
+  // Nombres de meses y cálculo de días restantes para cobro
+  const getNombreMesSiguiente = (fechaBase: Date) => {
+    const meses = [
+      "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+      "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
+    ];
+    const siguienteMesIndex = (fechaBase.getMonth() + 1) % 12;
+    return meses[siguienteMesIndex];
+  };
+
+  const getDiasRestantesParaPrimero = (fechaBase: Date) => {
+    const anio = fechaBase.getFullYear();
+    const mes = fechaBase.getMonth();
+    const sigPrimero = new Date(anio, mes + 1, 1);
+    const diffTime = sigPrimero.getTime() - fechaBase.getTime();
+    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    return diffDays;
+  };
+
+  const oyMesNombre = (index: number) => {
+    const meses = [
+      "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+      "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
+    ];
+    return meses[index] || "Mes";
+  };
+
+  // Rutina de revisión automatizada de cobro de agua potable ($100 el día 01 de cada mes)
+  const revisarCargosAguaMensual = async (actualList: Ejidatario[], targetDate: Date) => {
+    if (!actualList || actualList.length === 0) return;
+    
+    const anio = targetDate.getFullYear();
+    const mes = String(targetDate.getMonth() + 1).padStart(2, '0');
+    const mesActualStr = `${anio}-${mes}`; // ej: "2026-06"
+    
+    setEstaBuscandoCargos(true);
+    try {
+      const configDocRef = doc(db, 'configuracion', 'sistema_agua');
+      const configDocSnap = await getDoc(configDocRef);
+      
+      let yaAsignado = false;
+      if (configDocSnap.exists()) {
+        const cData = configDocSnap.data();
+        if (cData.ultimoMesCargado === mesActualStr) {
+          yaAsignado = true;
+        }
+      }
+      
+      if (!yaAsignado) {
+        console.log(`[Cobro Automático] Aplicando cuota mensual de agua potable ($100) para el ciclo ${mesActualStr}...`);
+        
+        // Asignación colectiva automática en la base de datos central
+        const promesas = actualList.map(async (ej) => {
+          const actualDebe = ej.debeAgua || 0;
+          const nuevoDebe = actualDebe + 100;
+          await setDoc(doc(db, 'ejidatarios', ej.id), {
+            ...ej,
+            debeAgua: nuevoDebe
+          });
+        });
+        await Promise.all(promesas);
+        
+        // Guardar estado de facturación para evitar duplicaciones
+        await setDoc(configDocRef, {
+          id: 'sistema_agua',
+          ultimoMesCargado: mesActualStr,
+          fechaAplicacion: targetDate.toISOString()
+        });
+        
+        // Publicar aviso urgente en el pizarrón de las asambleas ejidales automáticamente
+        const bAvisoId = `av_auto_agua_${anio}_${mes}`;
+        const bAviso = {
+          id: bAvisoId,
+          tipo: 'noticia',
+          titulo: `📢 Cuota Mensual de Agua Potable - ${oyMesNombre(targetDate.getMonth())} ${anio}`,
+          contenido: `Se hace de su conocimiento que con fecha primero del mes se ha cargado automáticamente la aportación de mantenimiento del pozo por la cantidad de $100 pesos a la cartera vencida de todos los ejidatarios socios. Favor de acudir con el administrador o Tesorería Ejidal para regularizar su estatus.`,
+          fecha: targetDate.toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' }),
+          urgente: true,
+          autor: 'Comisariado Ejidal',
+          timestamp: targetDate.getTime()
+        };
+        await setDoc(doc(db, 'avisos', bAvisoId), bAviso);
+        
+        setCargoAplicadoExitoso(mesActualStr);
+        setTimeout(() => setCargoAplicadoExitoso(null), 8500);
+      }
+    } catch (e) {
+      console.error("Error al aplicar cobros automáticos de agua:", e);
+    } finally {
+      setEstaBuscandoCargos(false);
     }
-  ]);
+  };
+
+  // Forzar cobro de agua inmediato (Módulo administrativo)
+  const forzarCargoCobroMensual_100 = async () => {
+    setEstaBuscandoCargos(true);
+    try {
+      const promesas = ejidatariosList.map(async (ej) => {
+        const actualDebe = ej.debeAgua || 0;
+        const nuevoDebe = actualDebe + 100;
+        await setDoc(doc(db, 'ejidatarios', ej.id), {
+          ...ej,
+          debeAgua: nuevoDebe
+        });
+      });
+      await Promise.all(promesas);
+      
+      const hoy = fechaSimulada || new Date();
+      const nId = `av_manual_agua_${Date.now()}`;
+      const mAviso = {
+        id: nId,
+        tipo: 'noticia',
+        titulo: `📢 Aplicación Extraordinaria de Cuota de Agua Potable ($100)`,
+        contenido: `Mesa Directiva ha aplicado un cargo general de mantenimiento preventivo de mangueras y tuberías de $100 pesos a toda la cartera vecinal de fomento al agua potable.`,
+        fecha: hoy.toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' }),
+        urgente: true,
+        autor: 'Comisariado Ejidal',
+        timestamp: hoy.getTime()
+      };
+      await setDoc(doc(db, 'avisos', nId), mAviso);
+      
+      setCargoAplicadoExitoso("manual_" + Date.now());
+      setTimeout(() => setCargoAplicadoExitoso(null), 8500);
+    } catch (e) {
+      console.error("Error al aplicar cobro extraordinario:", e);
+    } finally {
+      setEstaBuscandoCargos(false);
+    }
+  };
+
+
+  // Sistema de Avisos de la Mesa Directiva (User Intent). Fallback a default inicial local.
+  const [avisos, setAvisos] = useState<any[]>([]);
 
   // Formulario para publicación de nuevo aviso (Admin)
   const [nuevoAvisoTitulo, setNuevoAvisoTitulo] = useState('');
@@ -114,113 +228,323 @@ export default function App() {
   const [nuevaAsambleaTipo, setNuevaAsambleaTipo] = useState('');
   const [nuevaAsambleaFecha, setNuevaAsambleaFecha] = useState('');
 
+  // Google Sign-In helper methods
+  const handleGoogleSignIn = async () => {
+    const provider = new GoogleAuthProvider();
+    try {
+      await signInWithPopup(auth, provider);
+    } catch (error) {
+      console.error("Error signing in with Google:", error);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOut(auth);
+      setFirebaseUser(null);
+      setUserSession(null);
+      setLoggedEjidatarioId('');
+      setCurrentRole('ejidatario');
+    } catch (error) {
+      console.error("Error signing out:", error);
+    }
+  };
+
+
+
+  // 1. Connection check, Auth listener, and real-time database sync
+  useEffect(() => {
+    // 1a. Listen to Auth State changes
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+    });
+
+    // 1b. Test Connection
+    const testConnection = async () => {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('the client is offline')) {
+          console.error("Please check your Firebase configuration.");
+        }
+      }
+    };
+    testConnection();
+
+    // 1c. Live stream and autoseed of Ejidatarios
+    const refEjidatarios = collection(db, 'ejidatarios');
+    const unsubEjidatarios = onSnapshot(refEjidatarios, (snapshot) => {
+      if (snapshot.empty) {
+        // Run seed population to Firebase
+        EJIDATARIOS_SEEDS.forEach(async (ej) => {
+          try {
+            await setDoc(doc(db, 'ejidatarios', ej.id), ej);
+          } catch (e) {
+            handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${ej.id}`);
+          }
+        });
+      } else {
+        const list: Ejidatario[] = [];
+        snapshot.forEach((doc) => {
+          const data = doc.data() as Ejidatario;
+          if (data && data.nombre) {
+            data.nombre = data.nombre.replace(/^(Don|Doña|don|doña)\s+/i, '');
+          }
+          list.push(data);
+        });
+        setEjidatariosList(list);
+      }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'ejidatarios');
+    });
+
+    // 1d. Live stream and autoseed of Avisos
+    const getAvisoTimestamp = (av: any) => {
+      if (typeof av.timestamp === 'number') return av.timestamp;
+      if (av.id && av.id.startsWith('av_auto_agua_')) {
+        const parts = av.id.split('_');
+        if (parts.length >= 5) {
+          const year = parseInt(parts[3]);
+          const month = parseInt(parts[4]);
+          if (!isNaN(year) && !isNaN(month)) {
+            return new Date(year, month - 1, 1).getTime();
+          }
+        }
+      }
+      if (av.id && av.id.startsWith('av_manual_agua_')) {
+        const tsStr = av.id.replace('av_manual_agua_', '');
+        const ts = parseInt(tsStr);
+        if (!isNaN(ts)) return ts;
+      }
+      if (av.id && av.id.startsWith('av_') && av.id !== 'av1' && av.id !== 'av2' && av.id !== 'av3') {
+        const tsStr = av.id.replace('av_', '');
+        const ts = parseInt(tsStr);
+        if (!isNaN(ts)) return ts;
+      }
+      if (av.id === 'av1') return new Date(2026, 4, 20).getTime();
+      if (av.id === 'av2') return new Date(2026, 4, 18).getTime();
+      if (av.id === 'av3') return new Date(2026, 4, 15).getTime();
+      
+      if (av.fecha) {
+        const mesesEng: Record<string, number> = {
+          enero: 0, febrero: 1, marzo: 2, abril: 3, mayo: 4, junio: 5,
+          julio: 6, agosto: 7, septiembre: 8, octubre: 9, noviembre: 10, diciembre: 11
+        };
+        const cleaned = av.fecha.toLowerCase().replace(/de/g, '').replace(/,/g, '').replace(/\s+/g, ' ').trim();
+        const parts = cleaned.split(' ');
+        if (parts.length === 3) {
+          const dia = parseInt(parts[0]);
+          const mesNombre = parts[1];
+          const anio = parseInt(parts[2]);
+          const mesIndex = mesesEng[mesNombre] !== undefined ? mesesEng[mesNombre] : 4;
+          if (!isNaN(dia) && !isNaN(anio)) {
+            return new Date(anio, mesIndex, dia).getTime();
+          }
+        }
+      }
+      return 0;
+    };
+
+    const refAvisos = collection(db, 'avisos');
+    const unsubAvisos = onSnapshot(refAvisos, (snapshot) => {
+      if (snapshot.empty) {
+        // Seed default notices
+        const initialAvisos = [
+          {
+            id: "av1",
+            tipo: "asamblea",
+            titulo: "Convocatoria a Asamblea General Ordinaria",
+            contenido: "Se cita a todo el ejido este sábado a las 10:00 AM en el salón comunal. El punto central será acordar la distribución de turnos en las compuertas de agua del riego del temporal de verano y revisar el estado del fondo público comunitario.",
+            fecha: "20 de Mayo, 2026",
+            urgente: true,
+            autor: "Comisariado Ejidal",
+            timestamp: new Date(2026, 4, 20).getTime()
+          },
+          {
+            id: "av2",
+            tipo: "faena",
+            titulo: "Trabajo Comunitario: Conducción de la Acequia Mayor",
+            contenido: "Buenas tardes compañeros. El próximo domingo a las 7:00 AM realizaremos la faena de remoción de fango y limpieza general del camino principal. Recuerden asistir con pala y rastrillo. Quienes asistan mantendrán su semáforo de apoyos verde y libre de multas.",
+            fecha: "18 de Mayo, 2026",
+            urgente: false,
+            autor: "Comisión de Caminos y Aguas",
+            timestamp: new Date(2026, 4, 18).getTime()
+          },
+          {
+            id: "av3",
+            tipo: "noticia",
+            titulo: "Entrega Autorizada del Fertilizante Estatal de Siembra",
+            contenido: "Estimados ejidatarios, se confirma que el lote de fertilizantes gratis del bienestar ya está en las bodegas centrales del ejido. La entrega inicia este lunes de 8 AM a 2 PM. Recuerden que para recoger es indispensable presentar su Semáforo Verde (estar al corriente) sin multas pendientes.",
+            fecha: "15 de Mayo, 2026",
+            urgente: false,
+            autor: "Tesorería Ejidal",
+            timestamp: new Date(2026, 4, 15).getTime()
+          }
+        ];
+        initialAvisos.forEach(async (av) => {
+          try {
+            await setDoc(doc(db, 'avisos', av.id), av);
+          } catch (e) {
+            handleFirestoreError(e, OperationType.WRITE, `avisos/${av.id}`);
+          }
+        });
+      } else {
+        const list: any[] = [];
+        snapshot.forEach((doc) => {
+          list.push(doc.data());
+        });
+        // Sort from most recent to oldest
+        list.sort((a, b) => getAvisoTimestamp(b) - getAvisoTimestamp(a));
+        setAvisos(list);
+      }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'avisos');
+    });
+
+    return () => {
+      unsubAuth();
+      unsubEjidatarios();
+      unsubAvisos();
+    };
+  }, []);
+
+  // Efecto que revisa y aplica la cuota de agua potable automáticamente en la base central si es 01 del mes (o simulación)
+  useEffect(() => {
+    if (ejidatariosList.length > 0) {
+      revisarCargosAguaMensual(ejidatariosList, fechaSimulada || new Date());
+    }
+  }, [ejidatariosList.length, fechaSimulada]);
+
   const todasLasAsambleasConvocadas = Array.from(new Set(
     ejidatariosList.flatMap(ej => (ej.asambleas || []).map(a => a.tipo))
   ));
 
-  const handleAgregarAviso = (e: React.FormEvent) => {
+  const handleAgregarAviso = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nuevoAvisoTitulo.trim() || !nuevoAvisoContenido.trim()) return;
+    const nuevoId = "av_" + Date.now();
     const nuevoAviso = {
-      id: "av_" + Date.now(),
+      id: nuevoId,
       tipo: nuevoAvisoTipo,
       titulo: nuevoAvisoTitulo.trim(),
       contenido: nuevoAvisoContenido.trim(),
       fecha: new Date().toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' }),
       urgente: nuevoAvisoUrgente,
-      autor: "Comisariado Ejidal"
+      autor: "Comisariado Ejidal",
+      timestamp: Date.now()
     };
-    setAvisos(prev => [nuevoAviso, ...prev]);
+    try {
+      await setDoc(doc(db, 'avisos', nuevoId), nuevoAviso);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `avisos/${nuevoId}`);
+    }
     setNuevoAvisoTitulo('');
     setNuevoAvisoContenido('');
     setNuevoAvisoTipo('noticia');
     setNuevoAvisoUrgente(false);
   };
 
-  const handleAsignarNuevaAsambleaGral = (e: React.FormEvent) => {
+  const handleAsignarNuevaAsambleaGral = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nuevaAsambleaTipo.trim() || !nuevaAsambleaFecha.trim()) return;
     const asambleaTipo = nuevaAsambleaTipo.trim();
     const asambleaFecha = nuevaAsambleaFecha.trim();
 
-    setEjidatariosList(prevList => prevList.map(ej => {
+    const updatePromises = ejidatariosList.map(async (ej) => {
       const existe = (ej.asambleas || []).some(a => a.tipo.toLowerCase() === asambleaTipo.toLowerCase());
-      if (existe) return ej;
+      if (existe) return;
       const nuevaAs: Asamblea = {
-        id: "as_gral_" + Date.now(),
+        id: "as_gral_" + Date.now() + "_" + ej.id.slice(-4),
         tipo: asambleaTipo,
         fecha: asambleaFecha,
         asistio: true, // Por defecto presente
         multa: 0
       };
-      return {
-        ...ej,
-        asambleas: [...(ej.asambleas || []), nuevaAs]
-      };
-    }));
+      const updatedAsambleas = [...(ej.asambleas || []), nuevaAs];
+      try {
+        await setDoc(doc(db, 'ejidatarios', ej.id), { ...ej, asambleas: updatedAsambleas });
+      } catch (e) {
+        handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${ej.id}`);
+      }
+    });
 
+    await Promise.all(updatePromises);
     setSelectedAsambleaParaLista(asambleaTipo);
     setNuevaAsambleaTipo('');
     setNuevaAsambleaFecha('');
   };
 
-  const setAsistenciaAsambleaGral = (asambleaTipo: string, ejidatarioId: string, asistio: boolean) => {
-    setEjidatariosList(prevList => prevList.map(ej => {
-      if (ej.id === ejidatarioId) {
-        const updated = (ej.asambleas || []).map(a => {
-          if (a.tipo === asambleaTipo) {
-            return {
-              ...a,
-              asistio: asistio,
-              multa: asistio ? 0 : 200
-            };
-          }
-          return a;
-        });
+  const setAsistenciaAsambleaGral = async (asambleaTipo: string, ejidatarioId: string, asistio: boolean) => {
+    const ej = ejidatariosList.find(e => e.id === ejidatarioId);
+    if (!ej) return;
+
+    const updated = (ej.asambleas || []).map(a => {
+      if (a.tipo === asambleaTipo) {
         return {
-          ...ej,
-          asambleas: updated
+          ...a,
+          asistio: asistio,
+          multa: asistio ? 0 : 200
         };
       }
-      return ej;
-    }));
+      return a;
+    });
+
+    try {
+      await setDoc(doc(db, 'ejidatarios', ejidatarioId), { ...ej, asambleas: updated });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${ejidatarioId}`);
+    }
   };
 
   // Adaptadores funcionales para mantener compatibilidad absoluta con llamados de simulación y botones en Vista Ejidatario
-  const setFaenas = (val: Faena[] | ((prev: Faena[]) => Faena[])) => {
-    setEjidatariosList(prevList => prevList.map(ej => {
-      if (ej.id === selectedId) {
-        const nextFaenas = typeof val === 'function' ? val(ej.faenas) : val;
-        return { ...ej, faenas: nextFaenas };
-      }
-      return ej;
-    }));
+  const setFaenas = async (val: Faena[] | ((prev: Faena[]) => Faena[])) => {
+    if (currentRole !== 'administrador') {
+      console.warn("Intento de modificación de faenas denegado para rol 'ejidatario'");
+      return;
+    }
+    const ej = ejidatariosList.find(e => e.id === selectedId);
+    if (!ej) return;
+    const nextFaenas = typeof val === 'function' ? val(ej.faenas || []) : val;
+    try {
+      await setDoc(doc(db, 'ejidatarios', selectedId), { ...ej, faenas: nextFaenas });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${selectedId}`);
+    }
   };
 
-  const setAsambleas = (val: Asamblea[] | ((prev: Asamblea[]) => Asamblea[])) => {
-    setEjidatariosList(prevList => prevList.map(ej => {
-      if (ej.id === selectedId) {
-        const nextAsambleas = typeof val === 'function' ? val(ej.asambleas) : val;
-        return { ...ej, asambleas: nextAsambleas };
-      }
-      return ej;
-    }));
+  const setAsambleas = async (val: Asamblea[] | ((prev: Asamblea[]) => Asamblea[])) => {
+    if (currentRole !== 'administrador') {
+      console.warn("Intento de modificación de asambleas denegado para rol 'ejidatario'");
+      return;
+    }
+    const ej = ejidatariosList.find(e => e.id === selectedId);
+    if (!ej) return;
+    const nextAsambleas = typeof val === 'function' ? val(ej.asambleas || []) : val;
+    try {
+      await setDoc(doc(db, 'ejidatarios', selectedId), { ...ej, asambleas: nextAsambleas });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${selectedId}`);
+    }
   };
 
-  const setApoyos = (val: Apoyo[] | ((prev: Apoyo[]) => Apoyo[])) => {
-    setEjidatariosList(prevList => prevList.map(ej => {
-      if (ej.id === selectedId) {
-        const nextApoyos = typeof val === 'function' ? val(ej.apoyos) : val;
-        return { ...ej, apoyos: nextApoyos };
-      }
-      return ej;
-    }));
+  const setApoyos = async (val: Apoyo[] | ((prev: Apoyo[]) => Apoyo[])) => {
+    const ej = ejidatariosList.find(e => e.id === selectedId);
+    if (!ej) return;
+    const nextApoyos = typeof val === 'function' ? val(ej.apoyos || []) : val;
+    try {
+      await setDoc(doc(db, 'ejidatarios', selectedId), { ...ej, apoyos: nextApoyos });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${selectedId}`);
+    }
   };
 
   // Método de registro de un nuevo ejidatario
-  const handleAddEjidatario = (e: React.FormEvent) => {
+  const handleAddEjidatario = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nuevoNombre.trim()) return;
+
+    setRegistroError(null);
+    setRegistroExitoso(false);
 
     const extraId = 'ej_' + Date.now();
     const nuevo: Ejidatario = {
@@ -242,33 +566,89 @@ export default function App() {
       debeFiesta: parseFloat(nuevoDebeFiesta) || 0
     };
 
-    setEjidatariosList(prev => [...prev, nuevo]);
-    setSelectedId(extraId);
-    setNuevoNombre('');
-    setNuevoGenero('M');
-    setNuevoDebeAgua('0');
-    setNuevoDebeFiesta('0');
+    try {
+      await setDoc(doc(db, 'ejidatarios', extraId), nuevo);
+      setSelectedId(extraId);
+      setRegistroExitoso(true);
+      
+      // Limpiar formulario solo tras inserción exitosa documentada en servidor
+      setNuevoNombre('');
+      setNuevoGenero('M');
+      setNuevoDebeAgua('0');
+      setNuevoDebeFiesta('0');
+
+      // Desvanecer notificación de éxito automáticamente tras unos segundos
+      setTimeout(() => {
+        setRegistroExitoso(false);
+      }, 5000);
+    } catch (err: any) {
+      console.error("Error at handleAddEjidatario:", err);
+      // Extraemos el mensaje legible o de FirebaseError
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setRegistroError(`No se pudo registrar en la base de datos central: ${errMsg}`);
+    }
   };
 
   // Método de abono o saldar deudas específicos desde el panel agrupado
-  const liquidarDeudaConcepto = (ejidatarioId: string, concepto: 'agua' | 'fiesta' | 'multas') => {
-    setEjidatariosList(prev => prev.map(ej => {
-      if (ej.id === ejidatarioId) {
-        if (concepto === 'agua') {
-          return { ...ej, debeAgua: 0 };
-        } else if (concepto === 'fiesta') {
-          return { ...ej, debeFiesta: 0 };
-        } else if (concepto === 'multas') {
-          // Completar todas sus faenas y asambleas para dejarlo sin multas simuladas
-          return {
-            ...ej,
-            faenas: ej.faenas.map(f => ({ ...f, cumplio: true, multa: 0 })),
-            asambleas: ej.asambleas.map(a => ({ ...a, asistio: true, multa: 0 }))
-          };
-        }
+  const liquidarDeudaConcepto = async (ejidatarioId: string, concepto: 'agua' | 'fiesta' | 'multas') => {
+    const ej = ejidatariosList.find(e => e.id === ejidatarioId);
+    if (!ej) return;
+
+    let payload: Partial<Ejidatario> = {};
+    let montoCobrado = 0;
+    let categoria = '';
+    let conceptoFinanciero = '';
+
+    if (concepto === 'agua') {
+      montoCobrado = ej.debeAgua || 0;
+      payload = { debeAgua: 0 };
+      categoria = 'Servicio de Riego';
+      conceptoFinanciero = `Cobro de cuota de agua - ${ej.nombre}`;
+    } else if (concepto === 'fiesta') {
+      montoCobrado = ej.debeFiesta || 0;
+      payload = { debeFiesta: 0 };
+      categoria = 'Fiesta Comunitaria';
+      conceptoFinanciero = `Cobro de fiesta patronal - ${ej.nombre}`;
+    } else if (concepto === 'multas') {
+      const multasFaenas = (ej.faenas || []).reduce((sum, f) => sum + (!f.cumplio ? (f.multa || 150) : 0), 0);
+      const multasAsambleas = (ej.asambleas || []).reduce((sum, a) => sum + (!a.asistio ? (a.multa || 200) : 0), 0);
+      montoCobrado = multasFaenas + multasAsambleas;
+      payload = {
+        faenas: (ej.faenas || []).map(f => ({ ...f, cumplio: true, multa: 0 })),
+        asambleas: (ej.asambleas || []).map(a => ({ ...a, asistio: true, multa: 0 }))
+      };
+      categoria = 'Multas y Sanciones';
+      conceptoFinanciero = `Cobro de multas de faenas/asambleas - ${ej.nombre}`;
+    }
+
+    try {
+      // 1. Actualizar el estado de deudas del ejidatario en Firestore
+      await setDoc(doc(db, 'ejidatarios', ejidatarioId), { ...ej, ...payload });
+
+      // 2. Registrar el ingreso financiero correspondiente en Firestore si el monto es positivo
+      if (montoCobrado > 0) {
+        const docId = `mov-auto-${Date.now()}`;
+        const hoy = new Date();
+        const anio = hoy.getFullYear();
+        const mes = String(hoy.getMonth() + 1).padStart(2, '0');
+        const dia = String(hoy.getDate()).padStart(2, '0');
+        const fechaStr = `${anio}-${mes}-${dia}`;
+
+        const nuevoRegistro: RegistroFinanciero = {
+          id: docId,
+          tipo: 'ingreso',
+          concepto: conceptoFinanciero,
+          monto: montoCobrado,
+          fecha: fechaStr,
+          categoria: categoria,
+          descripcion: `Ingreso generado de forma automática al cobrar y saldar el concepto de "${concepto}" para el ejidatario ${ej.nombre}.`,
+          adjuntos: []
+        };
+        await setDoc(doc(db, 'registrosFinancieros', docId), nuevoRegistro);
       }
-      return ej;
-    }));
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${ejidatarioId}`);
+    }
   };
 
   // Estado para controlar la lectura de voz alta (Accesibilidad)
@@ -315,7 +695,8 @@ export default function App() {
   });
 
   // Alternamos si asistió o no a una asamblea
-  const toggleAsamblea = (id: string) => {
+  const toggleAsamblea = async (id: string) => {
+    if (currentRole !== 'administrador') return;
     const updated = asambleas.map(a => {
       if (a.id === id) {
         const asistioNuevo = !a.asistio;
@@ -327,11 +708,12 @@ export default function App() {
       }
       return a;
     });
-    setAsambleas(updated);
+    await setAsambleas(updated);
   };
 
   // Alternamos si cumplió o no con una faena
-  const toggleFaena = (id: string) => {
+  const toggleFaena = async (id: string) => {
+    if (currentRole !== 'administrador') return;
     const updated = faenas.map(f => {
       if (f.id === id) {
         const cumplioNuevo = !f.cumplio;
@@ -343,27 +725,18 @@ export default function App() {
       }
       return f;
     });
-    setFaenas(updated);
+    await setFaenas(updated);
   };
 
   // Reiniciar datos del perfil actual a los iniciales del Semillero
-  const reiniciarPerfil = () => {
+  const reiniciarPerfil = async () => {
     const seed = EJIDATARIOS_SEEDS.find(e => e.id === selectedId);
     if (seed) {
-      setFaenas([...seed.faenas]);
-      setAsambleas([...seed.asambleas]);
-      setApoyos([...seed.apoyos]);
-      // También reestablece sus adeudos si es del semillero original
-      setEjidatariosList(prev => prev.map(ej => {
-        if (ej.id === selectedId) {
-          return {
-            ...ej,
-            debeAgua: seed.debeAgua || 0,
-            debeFiesta: seed.debeFiesta || 0
-          };
-        }
-        return ej;
-      }));
+      try {
+        await setDoc(doc(db, 'ejidatarios', selectedId), seed);
+      } catch (e) {
+        handleFirestoreError(e, OperationType.WRITE, `ejidatarios/${selectedId}`);
+      }
     }
   };
 
@@ -377,7 +750,7 @@ export default function App() {
         return;
       }
 
-      const saludoText = `${currentEjidatario.nombre === 'Don Pedro Pérez' ? 'Bienvenido, Don Pedro Pérez.' : currentEjidatario.nombre === 'Doña María Gómez' ? 'Bienvenida, Doña María Gómez.' : 'Bienvenido, Don Cleto Ortiz.'}`;
+      const saludoText = `${currentEjidatario.genero === 'F' ? 'Bienvenida' : 'Bienvenido'}, ${currentEjidatario.nombre}.`;
       
       let colorLetra = '';
       if (color === 'verde') {
@@ -409,8 +782,8 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F0F2F5] text-[#1A1A1A] font-sans selection:bg-indigo-100 flex flex-col pb-24 antialiased">
       {/* SECCIÓN EXCLUSIVA PARA EL CONTROL DE ROL Y LOGIN (Fija arriba) */}
-      <div className="bg-slate-950 border-b-2 border-slate-900 py-3.5 px-4 sticky top-0 z-50 shadow-md">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
+      <div className="bg-slate-950 border-b-2 border-slate-900 py-2 sm:py-3.5 px-3 sm:px-4 sticky top-0 z-50 shadow-md">
+        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 sm:gap-4">
           <div className="flex items-center gap-3">
             <span className="flex h-3 w-3 rounded-full bg-indigo-500 animate-pulse shrink-0"></span>
             <p className="text-xs font-black text-slate-300 font-mono tracking-wider flex items-center gap-2">
@@ -419,7 +792,20 @@ export default function App() {
             </p>
           </div>
 
-          <div className="text-right text-xs text-slate-400 font-mono">
+          <div className="text-right text-xs text-slate-400 font-mono flex flex-wrap items-center gap-3 justify-end">
+            {/* Google Firebase Auth Sync Indicator */}
+            {firebaseUser ? (
+              <span className="bg-slate-900 text-slate-300 border border-slate-800 px-3 py-1.5 rounded-xl text-[10px] font-bold flex items-center gap-1.5 transition-colors">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+                <span>Firebase Admin: <strong className="text-white">{firebaseUser.displayName || firebaseUser.email}</strong></span>
+                <button onClick={handleSignOut} className="text-rose-400 hover:text-rose-350 font-black hover:underline ml-1 cursor-pointer">Salir</button>
+              </span>
+            ) : (
+              <button onClick={handleGoogleSignIn} className="bg-indigo-950/40 hover:bg-indigo-900/40 border-2 border-indigo-950 text-indigo-300 hover:text-indigo-200 font-extrabold text-[10px] px-3 py-1.5 rounded-xl cursor-pointer transition-all flex items-center gap-1 shrink-0">
+                🔒 Google Login (Firebase Auth)
+              </button>
+            )}
+
             {userSession ? (
               <div className="flex items-center gap-4">
                 <span className="text-slate-200 font-extrabold">
@@ -438,9 +824,9 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <span className="text-emerald-400 font-bold flex items-center gap-1.5 font-mono text-[10px]">
+              <span className="text-emerald-400 font-emerald-500 font-bold flex items-center gap-1.5 font-mono text-[10px]">
                 <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
-                SISTEMA PROTEGIDO POR PIN Y PADRÓN • SELECCIONA TU ACCESO
+                SELECCIONA TU ACCESO EJIDAL ABAJO
               </span>
             )}
           </div>
@@ -449,17 +835,17 @@ export default function App() {
 
       {userSession === null ? (
         /* PORTAL DE ACCESO / LOGIN (User Intent) */
-        <div className="flex- grow flex-1 flex flex-col justify-center items-center py-12 px-4 max-w-7xl mx-auto w-full">
+        <div className="flex-grow flex-1 flex flex-col justify-center items-center py-6 sm:py-12 px-4 max-w-7xl mx-auto w-full">
           
-          <div className="text-center mb-10 mt-6">
+          <div className="text-center mb-8 sm:mb-10 mt-3 sm:mt-6 px-1">
             <div className="inline-flex bg-indigo-50 border border-indigo-150 p-4 rounded-3xl mb-4 text-indigo-600 shadow-sm">
               <Landmark className="w-12 h-12" />
             </div>
             <p className="text-indigo-650 font-black tracking-widest uppercase text-xs">Mesa Directiva de San Isidro, Coahuila</p>
-            <h1 className="text-3xl md:text-5xl font-black text-slate-900 tracking-tight leading-tight mt-1.5">
+            <h1 className="text-2xl sm:text-3xl md:text-5xl font-black text-slate-900 tracking-tight leading-tight mt-1.5">
               Portal De Transparencia Ejidal
             </h1>
-            <p className="text-slate-500 font-semibold text-sm md:text-base max-w-2xl mx-auto mt-2">
+            <p className="text-slate-500 font-semibold text-xs sm:text-sm md:text-base max-w-2xl mx-auto mt-2">
               Bienvenido al sistema digital de rendición de cuentas. Selecciona tu perfil ejidal de la lista o accede como directivo de debates con tu clave PIN.
             </p>
           </div>
@@ -467,7 +853,7 @@ export default function App() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 w-full items-start">
             
             {/* COLUMNA EJIDATARIOS */}
-            <div className="lg:col-span-7 bg-white border-2 border-slate-200 rounded-[32px] p-6 md:p-8 shadow-sm text-left">
+            <div className="lg:col-span-7 bg-white border-2 border-slate-200 rounded-2xl sm:rounded-[32px] p-4 sm:p-6 md:p-8 shadow-sm text-left">
               <div className="flex items-center gap-3 mb-5 border-b border-slate-150 pb-4">
                 <span className="text-2xl">👴👵</span>
                 <div>
@@ -552,7 +938,7 @@ export default function App() {
             </div>
 
             {/* COLUMNA ADMINISTRADOR */}
-            <div className="lg:col-span-5 bg-slate-900 border-4 border-slate-800 rounded-[32px] p-6 md:p-8 shadow-xl text-left text-white flex flex-col justify-between">
+            <div className="lg:col-span-5 bg-slate-900 border-2 sm:border-4 border-slate-800 rounded-2xl sm:rounded-[32px] p-4 sm:p-6 md:p-8 shadow-xl text-left text-white flex flex-col justify-between">
               <div>
                 <div className="flex items-center gap-3 mb-5 border-b border-slate-800 pb-4">
                   <span className="text-2xl">🔐</span>
@@ -575,7 +961,7 @@ export default function App() {
                       setIsAdminAuthenticated(true);
                       setPinError('');
                     } else {
-                      setPinError('El PIN ingresado es incorrecto. Sigue la indicación de sugerencia abajo.');
+                      setPinError('El PIN ingresado es incorrecto. Por favor verifique e inténtelo de nuevo.');
                     }
                   }}
                   className="space-y-4"
@@ -607,10 +993,7 @@ export default function App() {
                     </p>
                   )}
 
-                  {/* Sugerencia informativa visual premium */}
-                  <div className="bg-amber-500/10 border border-amber-500/20 text-slate-300 p-3.5 rounded-2xl text-xs text-left font-semibold leading-relaxed">
-                    <strong className="font-extrabold text-amber-400">Demostración:</strong> El PIN de administración es <strong className="font-black bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded ml-1 font-mono">1234</strong>. Ingrésalo para saltar la seguridad.
-                  </div>
+
 
                   <button
                     type="submit"
@@ -631,13 +1014,13 @@ export default function App() {
       ) : (
         <>
           {/* ENCABEZADO DE LA COMUNIDAD (White Sleek Bordered Header) */}
-          <header className="bg-white border-b-2 border-slate-200 py-6 px-6 md:px-10 shadow-sm" id="encabezado-principal">
+          <header className="bg-white border-b-2 border-slate-200 py-4 sm:py-6 px-4 md:px-10 shadow-sm" id="encabezado-principal">
             <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-6">
-              <div className="flex items-center gap-4 text-center md:text-left">
+              <div className="flex flex-col sm:flex-row items-center gap-4 text-center sm:text-left">
                 <div className="bg-indigo-50 p-4 rounded-2xl border-2 border-indigo-100 shadow-inner flex items-center justify-center">
                   <Landmark className="w-8 h-8 text-indigo-600" />
                 </div>
-                <div className="text-left">
+                <div className="text-center sm:text-left">
                   <p className="text-indigo-600 text-xs font-black tracking-widest uppercase">
                     MESA DIRECTIVA • EJIDO SAN ISIDRO
                   </p>
@@ -653,21 +1036,85 @@ export default function App() {
               </div>
               
               {/* Perfil o credencial actual */}
-              <div className="bg-slate-50 border-2 border-slate-200 rounded-2xl p-3.5 w-full md:w-auto min-w-[280px] flex items-center gap-3.5">
-                <div className="w-12 h-12 bg-indigo-100 rounded-full flex items-center justify-center text-2xl shadow-inner border border-indigo-200 shrink-0">
-                  {currentEjidatario.genero === 'F' ? '👵' : '👴'}
+              {currentRole === 'ejidatario' ? (
+                <div className="bg-slate-50 border-2 border-slate-200 rounded-2xl p-3.5 w-full md:w-auto min-w-[280px] flex items-center gap-3.5 animate-in fade-in-50">
+                  <div className="w-12 h-12 bg-indigo-100 rounded-full flex items-center justify-center text-2xl shadow-inner border border-indigo-200 shrink-0">
+                    {currentEjidatario.genero === 'F' ? '👵' : '👴'}
+                  </div>
+                  <div className="text-left">
+                    <p className="text-indigo-650 text-[10px] font-black tracking-widest uppercase">PERFIL ACTIVO</p>
+                    <h2 className="text-lg font-black text-slate-900 leading-tight">{currentEjidatario.nombre}</h2>
+                    <span className="text-slate-500 text-xs font-bold block mt-0.5">📍 San Isidro, Coahuila</span>
+                  </div>
                 </div>
-                <div className="text-left">
-                  <p className="text-indigo-605 text-indigo-650 text-[10px] font-black tracking-widest uppercase">PERFIL ACTIVO</p>
-                  <h2 className="text-lg font-black text-slate-900 leading-tight">{currentEjidatario.nombre}</h2>
-                  <span className="text-slate-500 text-xs font-bold block mt-0.5">📍 San Isidro, Coahuila</span>
+              ) : (
+                <div className="flex flex-col sm:flex-row gap-2.5 shrink-0 w-full md:w-auto justify-end">
+                  <button
+                    onClick={() => {
+                      setIsAdminAuthenticated(false);
+                      setCurrentRole('ejidatario');
+                      setAdminPin('');
+                    }}
+                    className="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold text-xs transition-all cursor-pointer shadow-sm border-b-2 border-rose-800"
+                  >
+                    🔒 Cerrar Sesión Admin
+                  </button>
+                  <button
+                    onClick={() => {
+                      setCurrentRole('ejidatario');
+                    }}
+                    className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-xs transition-all cursor-pointer shadow-sm border-b-2 border-indigo-800"
+                  >
+                    👁️ Vista del Ejidatario
+                  </button>
                 </div>
-              </div>
+              )}
             </div>
           </header>
 
           {/* CONTENIDO PRINCIPAL: Sleek Grid Layout */}
-          <main className="max-w-7xl mx-auto px-6 md:px-10 py-10 flex-grow w-full">
+          <main className="max-w-7xl mx-auto px-4 md:px-10 py-6 sm:py-10 flex-grow w-full">
+            {/* Alerta de Cartera Vencida de Agua Potable (10 días antes del día 01 del siguiente mes) */}
+            {getDiasRestantesParaPrimero(fechaSimulada || new Date()) <= 10 && (
+              <div className="mb-6 bg-gradient-to-r from-amber-500 via-orange-500 to-red-600 text-white p-4 sm:p-5 rounded-2xl shadow-md border-b-4 border-red-700 font-sans relative overflow-hidden animate-in fade-in duration-300">
+                <div className="absolute right-0 top-0 translate-x-3 -translate-y-3 opacity-15 rotate-12 shrink-0 select-none">
+                  <Droplets className="w-32 h-32 text-white" />
+                </div>
+                <div className="relative z-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5 text-left">
+                    <span className="text-3xl animate-bounce select-none">💧</span>
+                    <div>
+                      <h4 className="font-black text-white text-base sm:text-lg leading-tight flex items-center gap-2">
+                        ¡Aviso de Regularización de Agua! (Día 01)
+                      </h4>
+                      <p className="text-amber-50 font-medium text-xs sm:text-sm mt-1 leading-relaxed">
+                        Se recuerda a todos los socios que se manejan los pagos de agua potable cada 01 del mes. El próximo periodo vencerá el día 01 de <strong className="text-white underline font-black">{getNombreMesSiguiente(fechaSimulada || new Date())}</strong>, momento en el cual se asignará el cargo automático mensual de $100 pesos a la cartera colectiva. Favor de presentarse hoy con el administrador para regularizar adeudos.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 md:self-center">
+                    <span className="bg-red-800/40 text-rose-100 hover:bg-red-950 px-3 py-1 rounded-lg text-xs font-black tracking-wider uppercase flex items-center gap-1 shrink-0 border border-red-600/30">
+                      ⌛ Faltan {getDiasRestantesParaPrimero(fechaSimulada || new Date())} días
+                    </span>
+                    <span className="bg-white/20 text-white px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider">
+                      Automático
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Notificación de Éxito de Facturación Colectiva Automática */}
+            {cargoAplicadoExitoso && (
+              <div className="mb-6 p-4 bg-emerald-50 border-2 border-emerald-200 text-emerald-950 rounded-2xl flex items-center gap-3 shadow-md text-sm font-bold font-sans animate-in fade-in slide-in-from-top-4 duration-300">
+                <span className="text-2xl">⚡</span>
+                <div className="text-left">
+                  <p className="font-extrabold text-emerald-950 text-base">¡Facturación Colectiva Mensual Aplicada!</p>
+                  <p className="text-xs text-emerald-800 font-semibold mt-0.5 uppercase">El cargo mensual recurrente por mantenimiento reglamentario de $100 pesos ha sido añadido de forma colectiva y sincronizado con el servidor de la nube.</p>
+                </div>
+              </div>
+            )}
+
             {currentRole === 'ejidatario' ? (
           /* ==================== VISTA EJIDATARIO ==================== */
           <div className="space-y-12">
@@ -677,28 +1124,32 @@ export default function App() {
               <section className="lg:col-span-5 flex flex-col gap-6" id="seccion-semaforo-central">
                 
                 {/* Contenedor del Semáforo Físico Sleek */}
-                <div className="bg-slate-900 text-white rounded-[48px] p-8 border-4 border-slate-800 shadow-lg flex flex-col items-center">
+                <div className="bg-slate-900 text-white rounded-3xl sm:rounded-[48px] p-4 sm:p-8 border-2 sm:border-4 border-slate-800 shadow-lg flex flex-col items-center">
                   
-                  <h2 className="text-slate-400 text-sm font-black tracking-widest uppercase bg-slate-950/80 px-5 py-2 rounded-full border border-slate-800 mb-8 select-none">
+                  <h2 className="text-slate-400 text-xs sm:text-sm font-black tracking-widest uppercase bg-slate-950/80 px-4 py-1.5 sm:px-5 sm:py-2 rounded-full border border-slate-800 mb-6 sm:mb-8 select-none">
                     ESTADO DE TU SEMÁFORO
                   </h2>
 
                   {/* CUERPO CENTRAL DEL SEMÁFORO FÍSICO */}
-                  <div className="bg-[#1E293B] rounded-[60px] p-[30px] shadow-[inset_0_4px_10px_rgba(0,0,0,0.5),_0_10px_25px_rgba(0,0,0,0.2)] flex flex-col gap-6 w-[160px] border-8 border-[#334155] mx-auto">
+                  <div className="bg-[#1E293B] rounded-[40px] sm:rounded-[60px] p-4 sm:p-[30px] shadow-[inset_0_4px_10px_rgba(0,0,0,0.5),_0_10px_25px_rgba(0,0,0,0.2)] flex flex-col gap-4 sm:gap-6 w-[120px] sm:w-[160px] border-4 sm:border-8 border-[#334155] mx-auto">
                     
                     {/* LUZ ROJA */}
                     <button
                       onClick={() => {
+                        if (currentRole !== 'administrador') return;
                         // Acción táctil intuitiva: cambia el estado de faenas y asambleas a falso para forzar rojo
                         setFaenas(faenas.map(f => ({ ...f, cumplio: false, multa: 150 })));
                         setAsambleas(asambleas.map(a => ({ ...a, asistio: false, multa: 200 })));
                       }}
-                      className={`w-24 h-24 rounded-full border-6 border-black/30 relative transition-all duration-300 cursor-pointer ${
+                      disabled={currentRole !== 'administrador'}
+                      className={`w-16 h-16 sm:w-24 sm:h-24 rounded-full border-4 sm:border-6 border-black/30 relative transition-all duration-300 ${
+                        currentRole === 'administrador' ? 'cursor-pointer' : 'cursor-default'
+                      } ${
                         color === 'rojo'
                           ? 'bg-[#dc2626] shadow-[0_0_40px_#ef4444,_inset_0_0_20px_rgba(255,255,255,0.4)]'
                           : 'bg-[#450a0a]'
                       }`}
-                      title="Presionar para simular semáforo rojo"
+                      title={currentRole === 'administrador' ? "Presionar para simular semáforo rojo" : `Estado del semáforo: ${color.toUpperCase()}`}
                     >
                       {/* Glossy Overlay (Lens Glint) */}
                       <div className="absolute top-[15%] left-[15%] w-1/4 h-1/4 bg-white/40 rounded-full" />
@@ -707,16 +1158,20 @@ export default function App() {
                     {/* LUZ AMARILLA */}
                     <button
                       onClick={() => {
+                        if (currentRole !== 'administrador') return;
                         // Acción táctil intuitiva: genera estado amarillo con una falta
                         setFaenas(faenas.map((f, idx) => idx === 0 ? { ...f, cumplio: false, multa: 150 } : { ...f, cumplio: true, multa: 0 }));
                         setAsambleas(asambleas.map(a => ({ ...a, asistio: true, multa: 0 })));
                       }}
-                      className={`w-24 h-24 rounded-full border-6 border-black/30 relative transition-all duration-300 cursor-pointer ${
+                      disabled={currentRole !== 'administrador'}
+                      className={`w-16 h-16 sm:w-24 sm:h-24 rounded-full border-4 sm:border-6 border-black/30 relative transition-all duration-300 ${
+                        currentRole === 'administrador' ? 'cursor-pointer' : 'cursor-default'
+                      } ${
                         color === 'amarillo'
                           ? 'bg-[#d97706] shadow-[0_0_40px_#f59e0b,_inset_0_0_20px_rgba(255,255,255,0.4)]'
                           : 'bg-[#422006]'
                       }`}
-                      title="Presionar para simular semáforo amarillo"
+                      title={currentRole === 'administrador' ? "Presionar para simular semáforo amarillo" : `Estado del semáforo: ${color.toUpperCase()}`}
                     >
                       {/* Glossy Overlay (Lens Glint) */}
                       <div className="absolute top-[15%] left-[15%] w-1/4 h-1/4 bg-white/40 rounded-full" />
@@ -725,16 +1180,20 @@ export default function App() {
                     {/* LUZ VERDE */}
                     <button
                       onClick={() => {
+                        if (currentRole !== 'administrador') return;
                         // Acción táctil intuitiva: restaura las asistencias de limpieza y reuniones para estar al corriente
                         setFaenas(faenas.map(f => ({ ...f, cumplio: true, multa: 0 })));
                         setAsambleas(asambleas.map(a => ({ ...a, asistio: true, multa: 0 })));
                       }}
-                      className={`w-24 h-24 rounded-full border-6 border-black/30 relative transition-all duration-300 cursor-pointer ${
+                      disabled={currentRole !== 'administrador'}
+                      className={`w-16 h-16 sm:w-24 sm:h-24 rounded-full border-4 sm:border-6 border-black/30 relative transition-all duration-300 ${
+                        currentRole === 'administrador' ? 'cursor-pointer' : 'cursor-default'
+                      } ${
                         color === 'verde'
                           ? 'bg-[#16a34a] shadow-[0_0_40px_#22c55e,_inset_0_0_20px_rgba(255,255,255,0.4)]'
                           : 'bg-[#064e3b]'
                       }`}
-                      title="Presionar para simular semáforo verde"
+                      title={currentRole === 'administrador' ? "Presionar para simular semáforo verde" : `Estado del semáforo: ${color.toUpperCase()}`}
                     >
                       {/* Glossy Overlay (Lens Glint) */}
                       <div className="absolute top-[15%] left-[15%] w-1/4 h-1/4 bg-white/40 rounded-full" />
@@ -743,7 +1202,7 @@ export default function App() {
                   </div>
 
                   {/* Plaqueta de estatus textual gigante */}
-                  <div className="mt-8 text-center w-full bg-slate-950 p-6 rounded-3xl border border-slate-800">
+                  <div className="mt-8 text-center w-full bg-slate-950 p-4 sm:p-6 rounded-2xl sm:rounded-3xl border border-slate-800">
                     <AnimatePresence mode="wait">
                       <motion.div
                         key={color}
@@ -752,7 +1211,7 @@ export default function App() {
                         exit={{ opacity: 0, scale: 0.95 }}
                         transition={{ duration: 0.2 }}
                       >
-                        <div className={`inline-block text-2xl font-black px-6 py-2 rounded-full border-2 mb-4 uppercase tracking-widest ${
+                        <div className={`inline-block text-base sm:text-2xl font-black px-4 py-1.5 sm:px-6 sm:py-2 rounded-full border-2 mb-4 uppercase tracking-widest ${
                           color === 'verde' ? 'bg-emerald-950/80 text-emerald-400 border-emerald-500' :
                           color === 'amarillo' ? 'bg-amber-950/80 text-amber-400 border-amber-500' :
                           'bg-rose-950/80 text-rose-400 border-rose-500'
@@ -762,13 +1221,13 @@ export default function App() {
                           {color === 'rojo' && 'R O J O'}
                         </div>
 
-                        <p className="text-2xl font-extrabold leading-snug">
+                        <p className="text-lg sm:text-2xl font-extrabold leading-snug">
                           {color === 'verde' && "Estás al corriente de tus tareas ejidales."}
                           {color === 'amarillo' && "¡Atención! Tienes un reporte pendiente."}
                           {color === 'rojo' && "¡Bloqueado de apoyos por multas!"}
                         </p>
 
-                        <p className="text-slate-400 text-base mt-2.5 leading-relaxed font-semibold">
+                        <p className="text-slate-400 text-xs sm:text-base mt-2 leading-relaxed font-semibold">
                           {color === 'verde' && "Tienes derecho inmediato a todos tus apoyos de siembra y bonos comunitarios."}
                           {color === 'amarillo' && "Ponte al corriente de tu obligación para asegurar que no se detengan tus próximos pagos gubernamentales."}
                           {color === 'rojo' && `Actualmente tienes $${totalMultas} pesos acumulados en multas ejidales pendientes de saldar.`}
@@ -782,31 +1241,31 @@ export default function App() {
                 {/* BOTÓN FÍSICO GIGANTE PARA AUDIOLECTURA (EXTREMA ACCESIBILIDAD) */}
                 <button
                   onClick={activarNarrador}
-                  className={`w-full py-5 px-6 rounded-[24px] border-4 text-xl font-bold flex items-center justify-center gap-4 transition-all duration-200 transform active:scale-97 cursor-pointer shadow-md hover:shadow-lg ${
+                  className={`w-full py-3 sm:py-5 px-3 sm:px-6 rounded-2xl sm:rounded-[24px] border-3 sm:border-4 text-base sm:text-xl font-bold flex items-center justify-center gap-3 sm:gap-4 transition-all duration-200 transform active:scale-97 cursor-pointer shadow-md hover:shadow-lg ${
                     isSpeaking
                       ? 'bg-rose-50 hover:bg-rose-100 border-rose-400 text-rose-950'
                       : 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-950'
                   }`}
                 >
-                  <div className={`p-3 rounded-2xl shrink-0 ${isSpeaking ? 'bg-rose-600 text-white animate-pulse' : 'bg-indigo-600 text-white'}`}>
-                    <Volume2 className="w-8 h-8" />
+                  <div className={`p-2.5 sm:p-3 rounded-xl sm:rounded-2xl shrink-0 ${isSpeaking ? 'bg-rose-600 text-white animate-pulse' : 'bg-indigo-600 text-white'}`}>
+                    <Volume2 className="w-6 h-6 sm:w-8 sm:h-8" />
                   </div>
                   <div className="text-left leading-tight">
-                    <span className="block font-extrabold text-2xl">
+                    <span className="block font-extrabold text-base sm:text-2xl">
                       {isSpeaking ? '❌ Detener lectura ejidal' : '🔊 Escuchar estado en voz alta'}
                     </span>
-                    <span className="text-sm font-semibold opacity-90 block mt-1.5">
+                    <span className="text-xs sm:text-sm font-semibold opacity-90 block mt-1">
                       La bocina te dictará de forma comprensible tu semáforo de apoyos.
                     </span>
                   </div>
                 </button>
 
                 {/* Cuadro de ayuda accesible */}
-                <div className="bg-white border-2 border-slate-200 rounded-[24px] p-6 shadow-sm text-left">
+                <div className="bg-white border-2 border-slate-200 rounded-2xl sm:rounded-[24px] p-4 sm:p-6 shadow-sm text-left">
                   <div className="flex gap-3">
                     <Info className="w-6 h-6 text-indigo-600 shrink-0 mt-0.5" />
                     <div className="text-sm text-slate-700">
-                      <p className="font-extrabold text-base text-slate-900">👴 Lectura rápida para los abuelitos:</p>
+                      <p className="font-extrabold text-base text-slate-900 font-sans tracking-tight">📖 Guía del sistema de cumplimiento ejidal:</p>
                       <p className="mt-1 leading-relaxed font-semibold">
                         Un semáforo es un letrero de cumplimiento: Verde significa que puedes retirar tus beneficios sin problema; Amarillo es alerta de una falta reciente de faenas; Rojo significa que debes regularizarte antes de cobrar.
                       </p>
@@ -1001,56 +1460,55 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Guía interactiva simple */}
+                  {/* Guía informativa de control de asistencia */}
                   <p className="text-slate-600 text-sm font-semibold mb-5 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200">
                     La asistencia a la asamblea ejidal es obligatoria para planear decisiones de agua y siembras. 
-                    <span className="text-indigo-600 font-extrabold block mt-1">💡 Puedes hacer clic sobre cualquier asamblea de abajo para simular si asistió o no.</span>
+                    <span className="text-indigo-600 font-extrabold block mt-1">🔒 El registro de asistencia es certificado y modificado únicamente por la Mesa Directiva.</span>
                   </p>
 
                   {/* LISTA DE ASAMBLEAS */}
                   <div className="space-y-4">
                     {filteredAsambleas.length > 0 ? (
                       filteredAsambleas.map((item) => (
-                        <button
+                        <div
                           key={item.id}
-                          onClick={() => toggleAsamblea(item.id)}
-                          className={`w-full text-left transition-all duration-150 transform active:scale-99 cursor-pointer ${
+                          className={`w-full text-left ${
                             item.asistio
-                              ? "flex justify-between items-center p-4.5 bg-green-50 border-2 border-green-200 rounded-2xl text-green-950 hover:bg-green-100/50"
-                              : "flex justify-between items-center p-4.5 bg-rose-50 border-2 border-rose-200 rounded-2xl text-rose-950 hover:bg-rose-100/50"
+                              ? "flex flex-col sm:flex-row justify-between sm:items-center p-4 sm:p-4.5 bg-green-50/70 border-2 border-green-100 rounded-2xl text-green-950 gap-3"
+                              : "flex flex-col sm:flex-row justify-between sm:items-center p-4 sm:p-4.5 bg-rose-50/70 border-2 border-rose-100 rounded-2xl text-rose-950 gap-3"
                           }`}
                         >
                           <div className="flex items-center gap-3.5">
                             <div className="shrink-0">
                               {item.asistio ? (
-                                <div className="bg-green-600 text-white rounded-full p-1.5 border border-green-700">
+                                <div className="bg-green-600 text-white rounded-full p-1.5 border border-green-750">
                                   <CheckCircle2 className="w-6 h-6" />
                                 </div>
                               ) : (
-                                <div className="bg-[#dc2626] text-white rounded-full p-1.5 border border-red-700">
+                                <div className="bg-[#dc2626] text-white rounded-full p-1.5 border border-red-750">
                                   <XCircle className="w-6 h-6" />
                                 </div>
                               )}
                             </div>
                             
                             <div className="flex flex-col text-left">
-                              <span className="text-lg font-extrabold text-slate-900 leading-tight">{item.tipo}</span>
+                              <span className="text-base sm:text-lg font-extrabold text-slate-900 leading-tight">{item.tipo}</span>
                               <div className="flex items-center gap-2 mt-1">
                                 <Calendar className="w-4.5 h-4.5 text-slate-400 shrink-0" />
-                                <span className="text-sm font-bold text-slate-500 uppercase">{item.fecha}</span>
+                                <span className="text-xs sm:text-sm font-bold text-slate-500 uppercase">{item.fecha}</span>
                               </div>
                             </div>
                           </div>
 
-                          <div className="text-right">
-                            <div className={`font-black text-lg ${item.asistio ? 'text-green-700' : 'text-rose-700'}`}>
+                          <div className="text-left sm:text-right shrink-0">
+                            <div className={`font-black text-base sm:text-lg ${item.asistio ? 'text-green-700' : 'text-rose-700'}`}>
                               {item.asistio ? "✓ ASISTIÓ" : "FALTÓ (Multa: 200)"}
                             </div>
-                            <span className="text-xs text-slate-550 font-bold block">
+                            <span className="text-[10px] sm:text-xs text-slate-550 font-bold block">
                               {item.asistio ? "Cumplido" : "Pendiente de abono"}
                             </span>
                           </div>
-                        </button>
+                        </div>
                       ))
                     ) : (
                       <div className="text-center py-10 border-2 border-dashed border-slate-200 rounded-2xl bg-slate-50/50">
@@ -1088,53 +1546,52 @@ export default function App() {
                   {/* Guía en lenguaje campesino */}
                   <p className="text-slate-600 text-sm font-semibold mb-5 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200">
                     Las faenas convocan a todos los ejidatarios a mantener limpios los accesos comunes y los canales de riego de siembra de temporal.
-                    <span className="text-orange-600 font-extrabold block mt-1">💡 Puedes presionar sobre cualquier faena para simular si cumplió o no.</span>
+                    <span className="text-orange-600 font-extrabold block mt-1">🔒 El cumplimiento de faenas colectivas es verificado y avalado únicamente por la Mesa Directiva.</span>
                   </p>
 
                   {/* LISTA DE FAENAS */}
                   <div className="space-y-4">
                     {filteredFaenas.length > 0 ? (
                       filteredFaenas.map((item) => (
-                        <button
+                        <div
                           key={item.id}
-                          onClick={() => toggleFaena(item.id)}
-                          className={`w-full text-left transition-all duration-150 transform active:scale-99 cursor-pointer ${
+                          className={`w-full text-left ${
                             item.cumplio
-                              ? "flex justify-between items-center p-4.5 bg-green-50 border-2 border-green-200 rounded-2xl text-green-950 hover:bg-green-100/50"
-                              : "flex justify-between items-center p-4.5 bg-rose-50 border-2 border-rose-200 rounded-2xl text-rose-950 hover:bg-rose-100/50"
+                              ? "flex flex-col sm:flex-row justify-between sm:items-center p-4 sm:p-4.5 bg-green-50/70 border-2 border-green-100 rounded-2xl text-green-950 gap-3"
+                              : "flex flex-col sm:flex-row justify-between sm:items-center p-4 sm:p-4.5 bg-rose-50/70 border-2 border-rose-100 rounded-2xl text-rose-950 gap-3"
                           }`}
                         >
                           <div className="flex items-center gap-3.5">
                             <div className="shrink-0">
                               {item.cumplio ? (
-                                <div className="bg-green-600 text-white rounded-full p-1.5 border border-green-700">
+                                <div className="bg-green-600 text-white rounded-full p-1.5 border border-green-750">
                                   <CheckCircle2 className="w-6 h-6" />
                                 </div>
                               ) : (
-                                <div className="bg-[#dc2626] text-white rounded-full p-1.5 border border-red-700">
+                                <div className="bg-[#dc2626] text-white rounded-full p-1.5 border border-red-750">
                                   <XCircle className="w-6 h-6" />
                                 </div>
                               )}
                             </div>
                             
                             <div className="flex flex-col text-left">
-                              <span className="text-lg font-extrabold text-slate-900 leading-tight">{item.actividad}</span>
+                              <span className="text-base sm:text-lg font-extrabold text-slate-900 leading-tight">{item.actividad}</span>
                               <div className="flex items-center gap-2 mt-1">
                                 <AlertTriangle className="w-4.5 h-4.5 text-slate-400 shrink-0" />
-                                <span className="text-sm font-bold text-slate-500 uppercase">{item.fecha}</span>
+                                <span className="text-xs sm:text-sm font-bold text-slate-500 uppercase">{item.fecha}</span>
                               </div>
                             </div>
                           </div>
 
-                          <div className="text-right">
-                            <div className={`font-black text-lg ${item.cumplio ? 'text-green-700' : 'text-rose-700'}`}>
+                          <div className="text-left sm:text-right shrink-0">
+                            <div className={`font-black text-base sm:text-lg ${item.cumplio ? 'text-green-700' : 'text-rose-700'}`}>
                               {item.cumplio ? "✓ CUMPLIÓ" : "FALTÓ (Multa: 150)"}
                             </div>
-                            <span className="text-xs text-slate-550 font-bold block">
+                            <span className="text-[10px] sm:text-xs text-slate-550 font-bold block">
                               {item.cumplio ? "Trabajado" : "Pendiente de abono"}
                             </span>
                           </div>
-                        </button>
+                        </div>
                       ))
                     ) : (
                       <div className="text-center py-10 border-2 border-dashed border-slate-200 rounded-2xl bg-slate-50/50">
@@ -1217,7 +1674,7 @@ export default function App() {
                       setIsAdminAuthenticated(true);
                       setPinError('');
                     } else {
-                      setPinError('PIN incorrecto. Siga indicación de la barra de sugerencia.');
+                      setPinError('PIN incorrecto. Por favor, inténtelo de nuevo.');
                     }
                   }}
                   className="mt-6 space-y-4"
@@ -1249,10 +1706,7 @@ export default function App() {
                     </p>
                   )}
 
-                  {/* Sugerencia para el calificador */}
-                  <div className="bg-amber-50 border border-amber-200 text-amber-950 p-3 rounded-2xl text-xs text-left font-semibold">
-                    🔑 <strong className="font-extrabold text-amber-900">Demostración:</strong> El PIN de seguridad oficial es <strong className="font-extrabold bg-amber-100 px-1.5 py-0.5 rounded border border-amber-300">1234</strong>. Ingrésalo para probar el sistema de inmediato.
-                  </div>
+
 
                   <button
                     type="submit"
@@ -1273,40 +1727,81 @@ export default function App() {
             ) : (
               /* SISTEMA DE GESTIÓN ADMINISTRATIVA COMPLETO */
               <div className="space-y-10">
-                {/* BANNER AVISO ADMINISTRADOR ACTIVO */}
-                <div className="bg-indigo-950 text-white rounded-3xl p-5 border-2 border-indigo-800 shadow-md flex flex-col sm:flex-row items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5 text-left">
-                    <div className="bg-amber-500 text-slate-950 p-2 rounded-xl shrink-0">
-                      <Unlock className="w-5 h-5" />
-                    </div>
+
+                {/* BARRA DE NAVEGACIÓN DE MÓDULOS DE REGISTRO RÁPIDO */}
+                <div className="bg-slate-900 border-2 border-slate-800 rounded-3xl p-4 sm:p-5 shadow-lg text-left animate-in fade-in-50">
+                  <div className="flex items-center gap-2 mb-3.5 border-b border-slate-805 border-slate-800 pb-2 flex-wrap">
+                    <span className="text-xl">⚙️</span>
                     <div>
-                      <h4 className="text-lg font-black leading-tight flex items-center gap-2">
-                        Sesión Directiva Activa <span className="text-xs bg-indigo-800 px-2 py-0.5 rounded text-indigo-200 font-mono">COMISARIADO</span>
-                      </h4>
-                      <p className="text-slate-300 text-xs font-semibold">
-                        Tienes autorización completa para registrar y auditar el libro de transacciones de la caja chica.
-                      </p>
+                      <h4 className="text-sm font-black text-white uppercase tracking-wider">Módulos de Registro y Gestión</h4>
+                      <p className="text-[10px] text-indigo-400 font-extrabold uppercase">Presiona un botón para dirigirte directo al módulo de trabajo</p>
                     </div>
                   </div>
-
-                  <div className="flex gap-2.5 shrink-0">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                     <button
                       onClick={() => {
-                        setIsAdminAuthenticated(false);
-                        setCurrentRole('ejidatario');
-                        setAdminPin('');
+                        const el = document.getElementById('modulo-comunicados');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                       }}
-                      className="px-4 py-2 bg-rose-650 hover:bg-rose-700 border-b-3 border-rose-900 text-white rounded-xl font-bold text-xs transition-all cursor-pointer"
+                      className="flex flex-col items-center justify-center p-3 bg-slate-950 hover:bg-slate-800 border-2 border-slate-800 hover:border-indigo-500 rounded-2xl text-center cursor-pointer transition-all gap-1.5 text-white active:scale-95 group shadow-inner"
                     >
-                      🔒 Cerrar Sesión Administrador
+                      <span className="text-xl sm:text-2xl group-hover:scale-110 transition-transform">📢</span>
+                      <span className="text-[10px] sm:text-xs font-black tracking-tight block">Comunicados</span>
                     </button>
+
                     <button
                       onClick={() => {
-                        setCurrentRole('ejidatario');
+                        const el = document.getElementById('modulo-lista');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                       }}
-                      className="px-4 py-2 bg-indigo-800 hover:bg-indigo-755 text-white rounded-xl font-bold text-xs transition-all border border-indigo-700 cursor-pointer"
+                      className="flex flex-col items-center justify-center p-3 bg-slate-950 hover:bg-slate-800 border-2 border-slate-800 hover:border-amber-500 rounded-2xl text-center cursor-pointer transition-all gap-1.5 text-white active:scale-95 group shadow-inner"
                     >
-                      👁️ Simular Vista Pública
+                      <span className="text-xl sm:text-2xl group-hover:scale-110 transition-transform">🗳️</span>
+                      <span className="text-[10px] sm:text-xs font-black tracking-tight block">Pase de Lista</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        const el = document.getElementById('modulo-cartera');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="flex flex-col items-center justify-center p-3 bg-slate-950 hover:bg-slate-800 border-2 border-slate-800 hover:border-rose-500 rounded-2xl text-center cursor-pointer transition-all gap-1.5 text-white active:scale-95 group shadow-inner"
+                    >
+                      <span className="text-xl sm:text-2xl group-hover:scale-110 transition-transform">📊</span>
+                      <span className="text-[10px] sm:text-xs font-black tracking-tight block">Cartera Vencida</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        const el = document.getElementById('modulo-padron');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="flex flex-col items-center justify-center p-3 bg-slate-950 hover:bg-slate-800 border-2 border-slate-800 hover:border-emerald-500 rounded-2xl text-center cursor-pointer transition-all gap-1.5 text-white active:scale-95 group shadow-inner"
+                    >
+                      <span className="text-xl sm:text-2xl group-hover:scale-110 transition-transform">👥</span>
+                      <span className="text-[10px] sm:text-xs font-black tracking-tight block">Padrón Ejidal</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        const el = document.getElementById('modulo-ficha');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="flex flex-col items-center justify-center p-3 bg-slate-950 hover:bg-slate-800 border-2 border-slate-800 hover:border-sky-500 rounded-2xl text-center cursor-pointer transition-all gap-1.5 text-white active:scale-95 group shadow-inner"
+                    >
+                      <span className="text-xl sm:text-2xl group-hover:scale-110 transition-transform">🪪</span>
+                      <span className="text-[10px] sm:text-xs font-black tracking-tight block">Ficha de Cuentas</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        const el = document.getElementById('modulo-finanzas');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="flex flex-col items-center justify-center p-3 bg-slate-950 hover:bg-slate-800 border-2 border-slate-800 hover:border-indigo-400 rounded-2xl text-center cursor-pointer transition-all gap-1.5 text-white active:scale-95 group shadow-inner"
+                    >
+                      <span className="text-xl sm:text-2xl group-hover:scale-110 transition-transform">💰</span>
+                      <span className="text-[10px] sm:text-xs font-black tracking-tight block">Caja Chica</span>
                     </button>
                   </div>
                 </div>
@@ -1315,7 +1810,7 @@ export default function App() {
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
                   
                   {/* CARD A (5 columnas): PUBLICAR NUEVO COMUNICADO */}
-                  <div className="lg:col-span-5 bg-white border-2 border-slate-200 rounded-[28px] p-6 md:p-8 shadow-sm text-left flex flex-col justify-between">
+                  <div id="modulo-comunicados" className="lg:col-span-5 bg-white border-2 border-slate-200 rounded-[28px] p-6 md:p-8 shadow-sm text-left flex flex-col justify-between scroll-mt-24">
                     <div>
                       <div className="flex items-center gap-3 mb-5 border-b border-slate-150 pb-4">
                         <span className="text-2xl">📢</span>
@@ -1396,7 +1891,7 @@ export default function App() {
                   </div>
 
                   {/* CARD B (7 columnas): CONTROL DE PASE DE LISTA EN ASAMBLEAS */}
-                  <div className="lg:col-span-7 bg-white border-2 border-slate-200 rounded-[28px] p-6 md:p-8 shadow-sm text-left flex flex-col justify-between">
+                  <div id="modulo-lista" className="lg:col-span-7 bg-white border-2 border-slate-200 rounded-[28px] p-6 md:p-8 shadow-sm text-left flex flex-col justify-between scroll-mt-24">
                     <div>
                       <div className="flex items-center justify-between gap-4 mb-5 border-b border-slate-150 pb-4 flex-wrap">
                         <div className="flex items-center gap-3">
@@ -1527,7 +2022,7 @@ export default function App() {
                 {/* =========================================================================
                      1. RESUMEN GLOBAL DE CARTERA VENCIDA AGRUPADO POR CONCEPTOS
                      ========================================================================= */}
-                <div className="bg-slate-900 text-white rounded-[32px] p-6 md:p-8 border-4 border-slate-800 shadow-xl">
+                <div id="modulo-cartera" className="bg-slate-900 text-white rounded-[32px] p-6 md:p-8 border-4 border-slate-800 shadow-xl scroll-mt-24">
                   <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6 border-b border-indigo-950 pb-5">
                     <div className="text-left">
                       <p className="text-amber-400 text-xs font-black tracking-widest uppercase">AUDITORÍA FINANCIERA GENERAL</p>
@@ -1588,6 +2083,62 @@ export default function App() {
                           ) : (
                             <p className="text-slate-500 text-xs italic py-4 text-center">¡Nadie debe agua potable!</p>
                           )}
+                        </div>
+
+                        {/* MÓDULO INTERACTIVO DE SIMULACIÓN Y FACTURACIÓN DE AGUA */}
+                        <div className="mt-4 pt-4 border-t border-slate-850 flex flex-col gap-2.5">
+                          <div className="flex items-center justify-between gap-1.5 bg-slate-900/60 p-2 rounded-xl border border-slate-800">
+                            <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider">Simular Fecha:</span>
+                            <div className="flex gap-1.5">
+                              <button
+                                onClick={() => {
+                                  const d = new Date();
+                                  d.setDate(25); // día 25 (Aviso de 10 días activo)
+                                  setFechaSimulada(d);
+                                }}
+                                className={`px-2 py-1 text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer ${
+                                  fechaSimulada && fechaSimulada.getDate() === 25
+                                    ? 'bg-amber-500 text-slate-950'
+                                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                                }`}
+                                title="Simular Día 25 (Aviso activo)"
+                              >
+                                Día 25
+                              </button>
+                              <button
+                                onClick={() => {
+                                  const d = new Date();
+                                  d.setDate(15); // día 15 (Sin advertencia)
+                                  setFechaSimulada(d);
+                                }}
+                                className={`px-2 py-1 text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer ${
+                                  fechaSimulada && fechaSimulada.getDate() === 15
+                                    ? 'bg-amber-500 text-slate-950'
+                                    : 'bg-slate-100 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                                }`}
+                                title="Simular Día 15 (Sin Advertencia)"
+                              >
+                                Día 15
+                              </button>
+                              {fechaSimulada && (
+                                <button
+                                  onClick={() => setFechaSimulada(null)}
+                                  className="px-2 py-1 text-[9px] bg-rose-950 hover:bg-rose-900 border border-rose-850 text-rose-250 font-extrabold rounded-lg cursor-pointer"
+                                  title="Fecha real del sistema"
+                                >
+                                  Real
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <button
+                            onClick={forzarCargoCobroMensual_100}
+                            disabled={estaBuscandoCargos}
+                            className="w-full py-2.5 bg-sky-950/60 hover:bg-sky-900 border border-sky-800/80 text-sky-400 font-black text-[10px] rounded-xl uppercase tracking-widest flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-sm hover:text-white disabled:opacity-50"
+                          >
+                            ⚡ Aplicar Cargo Extra ($100 a todos)
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -1687,7 +2238,7 @@ export default function App() {
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
                   
                   {/* COLUMNA REGISTRO (7 columnas): Listado Completo */}
-                  <div className="lg:col-span-7 bg-white border-2 border-slate-200 rounded-[32px] p-6 shadow-sm flex flex-col justify-between text-left">
+                  <div id="modulo-padron" className="lg:col-span-7 bg-white border-2 border-slate-200 rounded-[32px] p-6 shadow-sm flex flex-col justify-between text-left scroll-mt-24">
                     <div>
                       <div className="flex justify-between items-start mb-5 pb-4 border-b border-slate-100">
                         <div>
@@ -1783,6 +2334,27 @@ export default function App() {
                         </div>
                       </div>
 
+                      {/* Alertas de Registro */}
+                      {registroExitoso && (
+                        <div className="mb-4 p-3.5 bg-emerald-50 border-2 border-emerald-200 text-emerald-900 rounded-2xl flex items-center gap-2.5 text-xs font-bold font-sans">
+                          <span className="text-xl">✅</span>
+                          <div>
+                            <p className="font-extrabold text-emerald-950">¡Socio Incorporado!</p>
+                            <p className="text-[10px] text-emerald-800 font-semibold uppercase">El nuevo ejidatario ha sido guardado y sincronizado de forma segura en la base de datos central.</p>
+                          </div>
+                        </div>
+                      )}
+
+                      {registroError && (
+                        <div className="mb-4 p-3.5 bg-rose-50 border-2 border-rose-200 text-rose-950 rounded-2xl flex items-center gap-2.5 text-xs font-bold font-sans">
+                          <span className="text-xl">⚠️</span>
+                          <div>
+                            <p className="font-extrabold text-rose-950">Error del Servidor</p>
+                            <p className="text-[10px] text-rose-800 font-semibold uppercase mt-0.5">{registroError}</p>
+                          </div>
+                        </div>
+                      )}
+
                       <form onSubmit={handleAddEjidatario} className="grid grid-cols-1 sm:grid-cols-12 gap-4">
                         <div className="sm:col-span-5 text-left">
                           <label htmlFor="form-new-nombre" className="block text-[10px] font-black text-slate-500 uppercase">Nombre Completo</label>
@@ -1790,7 +2362,7 @@ export default function App() {
                             type="text"
                             id="form-new-nombre"
                             required
-                            placeholder="Ej. Don Manuel Sánchez"
+                            placeholder="Ej. Manuel Sánchez"
                             value={nuevoNombre}
                             onChange={(e) => setNuevoNombre(e.target.value)}
                             className="w-full mt-1 px-3 py-2 text-sm font-bold bg-slate-50 border-2 border-slate-200 focus:border-indigo-505 focus:border-indigo-500 rounded-lg focus:outline-none"
@@ -1845,6 +2417,8 @@ export default function App() {
                           />
                         </div>
 
+
+
                         <div className="sm:col-span-12">
                           <button
                             type="submit"
@@ -1858,7 +2432,7 @@ export default function App() {
                   </div>
 
                   {/* COLUMNA PERFIL DETALLADO + CONTROL (5 columnas): Detalle e Historial */}
-                  <div className="lg:col-span-5 bg-white border-2 border-slate-200 rounded-[32px] p-6 shadow-sm text-left flex flex-col justify-between">
+                  <div id="modulo-ficha" className="lg:col-span-5 bg-white border-2 border-slate-200 rounded-[32px] p-6 shadow-sm text-left flex flex-col justify-between scroll-mt-24">
                     <div>
                       <div className="flex justify-between items-center pb-4 border-b border-slate-100 mb-5">
                         <div className="flex items-center gap-2">
@@ -1913,14 +2487,14 @@ export default function App() {
                               id="input-man-agua"
                               min="0"
                               value={currentEjidatario.debeAgua ?? 0}
-                              onChange={(e) => {
+                              onChange={async (e) => {
                                 const val = parseFloat(e.target.value) || 0;
-                                setEjidatariosList(prev => prev.map(ej => {
-                                  if (ej.id === selectedId) {
-                                    return { ...ej, debeAgua: val };
-                                  }
-                                  return ej;
-                                }));
+                                const updatedEj = { ...currentEjidatario, debeAgua: val };
+                                try {
+                                  await setDoc(doc(db, 'ejidatarios', selectedId), updatedEj);
+                                } catch (err) {
+                                  handleFirestoreError(err, OperationType.WRITE, `ejidatarios/${selectedId}`);
+                                }
                               }}
                               className="w-full mt-1 px-3 py-1.5 text-sm font-black text-slate-900 bg-slate-50 border-2 border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg focus:outline-none"
                             />
@@ -1929,20 +2503,20 @@ export default function App() {
                           <div className="text-left">
                             <label htmlFor="input-man-fiesta" className="block text-[10px] font-black text-slate-500 uppercase tracking-wider">Deuda de Fiesta ($)</label>
                             <input
-                              type="number"
-                              id="input-man-fiesta"
-                              min="0"
-                              value={currentEjidatario.debeFiesta ?? 0}
-                              onChange={(e) => {
-                                const val = parseFloat(e.target.value) || 0;
-                                setEjidatariosList(prev => prev.map(ej => {
-                                  if (ej.id === selectedId) {
-                                    return { ...ej, debeFiesta: val };
+                                type="number"
+                                id="input-man-fiesta"
+                                min="0"
+                                value={currentEjidatario.debeFiesta ?? 0}
+                                onChange={async (e) => {
+                                  const val = parseFloat(e.target.value) || 0;
+                                  const updatedEj = { ...currentEjidatario, debeFiesta: val };
+                                  try {
+                                    await setDoc(doc(db, 'ejidatarios', selectedId), updatedEj);
+                                  } catch (err) {
+                                    handleFirestoreError(err, OperationType.WRITE, `ejidatarios/${selectedId}`);
                                   }
-                                  return ej;
-                                }));
-                              }}
-                              className="w-full mt-1 px-3 py-1.5 text-sm font-black text-slate-900 bg-slate-50 border-2 border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg focus:outline-none"
+                                }}
+                                className="w-full mt-1 px-3 py-1.5 text-sm font-black text-slate-900 bg-slate-50 border-2 border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg focus:outline-none"
                             />
                           </div>
                         </div>
@@ -2007,7 +2581,9 @@ export default function App() {
                 </div>
 
                 {/* EL COMPONENTE COMPLETO DE INGRESOS Y GASTOS (CON CRUD ACTIVADO COMO ADMIN) */}
-                <FinancePanel isAdmin={true} />
+                <div id="modulo-finanzas" className="scroll-mt-24">
+                  <FinancePanel isAdmin={true} />
+                </div>
               </div>
             )}
           </div>

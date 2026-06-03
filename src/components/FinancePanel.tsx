@@ -17,6 +17,8 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { RegistroFinanciero, Adjunto, REGISTROS_FINANCIEROS_SEEDS } from '../data';
+import { collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 
 interface FinancePanelProps {
   isAdmin: boolean;
@@ -48,24 +50,46 @@ export default function FinancePanel({ isAdmin }: FinancePanelProps) {
   
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Load from local storage on mount
+  // Load from Firestore on mount
   useEffect(() => {
-    const saved = localStorage.getItem('ejido_finanzas');
-    if (saved) {
-      try {
-        setMovimientos(JSON.parse(saved));
-      } catch (e) {
-        setMovimientos(REGISTROS_FINANCIEROS_SEEDS);
+    const refReg = collection(db, 'registrosFinancieros');
+    const unsub = onSnapshot(refReg, (snapshot) => {
+      if (snapshot.empty) {
+        // Run seed population to Firebase
+        REGISTROS_FINANCIEROS_SEEDS.forEach(async (reg) => {
+          try {
+            await setDoc(doc(db, 'registrosFinancieros', reg.id), reg);
+          } catch (e) {
+            handleFirestoreError(e, OperationType.WRITE, `registrosFinancieros/${reg.id}`);
+          }
+        });
+      } else {
+        const list: RegistroFinanciero[] = [];
+        snapshot.forEach((doc) => {
+          list.push(doc.data() as RegistroFinanciero);
+        });
+        // Sort by date descending with a tie-breaker on ID (timestamps) to guarantee newest show first
+        list.sort((a, b) => {
+          const dateComp = b.fecha.localeCompare(a.fecha);
+          if (dateComp !== 0) return dateComp;
+          return b.id.localeCompare(a.id);
+        });
+        setMovimientos(list);
       }
-    } else {
-      setMovimientos(REGISTROS_FINANCIEROS_SEEDS);
-    }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'registrosFinancieros');
+    });
+
+    return () => unsub();
   }, []);
 
-  // Save to local storage when list changes
-  const saveMovimientos = (newList: RegistroFinanciero[]) => {
-    setMovimientos(newList);
-    localStorage.setItem('ejido_finanzas', JSON.stringify(newList));
+  // Removed local storage writer as we bind instantly to live Firestore streams
+  const saveMovimientos = async (id: string, record: RegistroFinanciero) => {
+    try {
+      await setDoc(doc(db, 'registrosFinancieros', id), record);
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `registrosFinancieros/${id}`);
+    }
   };
 
   // Helper categories
@@ -150,7 +174,7 @@ export default function FinancePanel({ isAdmin }: FinancePanelProps) {
     }
   };
 
-  const agregarMovimiento = (e: React.FormEvent) => {
+  const agregarMovimiento = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!concepto.trim()) {
       alert('Por favor ingresa un concepto para el movimiento.');
@@ -162,8 +186,9 @@ export default function FinancePanel({ isAdmin }: FinancePanelProps) {
       return;
     }
 
+    const mId = `mov-${Date.now()}`;
     const nuevoMovimiento: RegistroFinanciero = {
-      id: `mov-${Date.now()}`,
+      id: mId,
       tipo,
       concepto: concepto.trim(),
       monto: parsedMonto,
@@ -173,22 +198,26 @@ export default function FinancePanel({ isAdmin }: FinancePanelProps) {
       adjuntos: adjuntosEnCola
     };
 
-    const updatedList = [nuevoMovimiento, ...movimientos];
-    saveMovimientos(updatedList);
-
-    // Reset form states
-    setConcepto('');
-    setMonto('');
-    setDescripcion('');
-    setAdjuntosEnCola([]);
-    
-    alert(`✓ Movimiento registrado con éxito: ${nuevoMovimiento.concepto}`);
+    try {
+      await setDoc(doc(db, 'registrosFinancieros', mId), nuevoMovimiento);
+      // Reset form states ONLY on success
+      setConcepto('');
+      setMonto('');
+      setDescripcion('');
+      setAdjuntosEnCola([]);
+      alert(`✓ Movimiento registrado con éxito: ${nuevoMovimiento.concepto}`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `registrosFinancieros/${mId}`);
+    }
   };
 
-  const eliminarMovimiento = (id: string, conceptoMov: string) => {
+  const eliminarMovimiento = async (id: string, conceptoMov: string) => {
     if (window.confirm(`¿Estás seguro de eliminar el registro de "${conceptoMov}"? Esta acción será reportada en la auditoría ejidal.`)) {
-      const filtered = movimientos.filter(m => m.id !== id);
-      saveMovimientos(filtered);
+      try {
+        await deleteDoc(doc(db, 'registrosFinancieros', id));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `registrosFinancieros/${id}`);
+      }
     }
   };
 

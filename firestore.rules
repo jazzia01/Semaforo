@@ -1,0 +1,101 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global safety net catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global helpers & primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Enforce validation for Ejidatarios
+    function isValidEjidatario(data) {
+      return data.id is string && data.id.size() <= 128
+          && data.nombre is string && data.nombre.size() > 0 && data.nombre.size() <= 100
+          && data.genero is string && (data.genero == 'M' || data.genero == 'F')
+          && data.ejido is string && data.ejido.size() <= 150
+          && (data.debeAgua == null || data.debeAgua is int || data.debeAgua is float)
+          && (data.debeFiesta == null || data.debeFiesta is int || data.debeFiesta is float);
+    }
+
+    // Enforce validation for financial records
+    function isValidRegistro(data) {
+      return data.id is string && data.id.size() <= 128
+          && data.tipo is string && (data.tipo == 'ingreso' || data.tipo == 'gasto')
+          && data.concepto is string && data.concepto.size() > 0 && data.concepto.size() <= 200
+          && (data.monto is int || data.monto is float) && data.monto > 0
+          && data.fecha is string && data.fecha.size() <= 30
+          && data.categoria is string && data.categoria.size() <= 100;
+    }
+
+    // Enforce validation for announcements (avisos)
+    function isValidAviso(data) {
+      return data.id is string && data.id.size() <= 128
+          && data.tipo is string && (data.tipo == 'asamblea' || data.tipo == 'faena' || data.tipo == 'noticia')
+          && data.titulo is string && data.titulo.size() > 0 && data.titulo.size() <= 150
+          && data.contenido is string && data.contenido.size() > 0 && data.contenido.size() <= 2000
+          && data.fecha is string && data.fecha.size() <= 30
+          && data.autor is string && data.autor.size() <= 100;
+    }
+
+    // Enforce validation for water configuration
+    function isValidConfiguracion(data) {
+      return data.id is string && data.id.size() <= 128
+          && data.ultimoMesCargado is string && data.ultimoMesCargado.size() <= 10
+          && (data.fechaAplicacion == null || (data.fechaAplicacion is string && data.fechaAplicacion.size() <= 30));
+    }
+
+    // collection rules
+    match /ejidatarios/{ejidatarioId} {
+      allow read: if true; // Public agrarian transparency
+      allow create, update: if (
+        isValidId(ejidatarioId) && 
+        isValidEjidatario(incoming()) 
+      );
+      allow delete: if isValidId(ejidatarioId);
+    }
+
+    match /registrosFinancieros/{registroId} {
+      allow read: if true; // Public financial visibility
+      allow create, update: if (
+        isValidId(registroId) && 
+        isValidRegistro(incoming())
+      );
+      allow delete: if isValidId(registroId);
+    }
+
+    match /avisos/{avisoId} {
+      allow read: if true; // Public board visibility
+      allow create, update: if (
+        isValidId(avisoId) && 
+        isValidAviso(incoming())
+      );
+      allow delete: if isValidId(avisoId);
+    }
+
+    match /configuracion/{configId} {
+      allow read: if true; // Public configuration reading
+      allow create, update: if (
+        isValidId(configId) && 
+        isValidConfiguracion(incoming())
+      );
+      allow delete: if isValidId(configId);
+    }
+  }
+}
